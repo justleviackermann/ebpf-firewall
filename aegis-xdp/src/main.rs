@@ -176,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    println!("Firewall ready. Commands: block <ip>, unblock <ip>, stats");
+    println!("Firewall ready. Commands: block <ip>, unblock <ip>,stats");
 
     loop {
         tokio::select! {

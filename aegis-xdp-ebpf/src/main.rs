@@ -1,11 +1,30 @@
 #![no_std]
 #![no_main]
 use aegis_xdp_common::TrafficStats;
+use aya_ebpf::helpers::generated::{bpf_spin_lock, bpf_spin_unlock};
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::{HashMap, PerCpuArray};
+use aya_ebpf::{bindings::BPF_NOEXIST, helpers::bpf_ktime_get_ns};
+use aya_ebpf::{bindings::bpf_spin_lock, btf_maps::HashMap as BtfHashMap, macros::btf_map};
 use aya_ebpf::{bindings::xdp_action, macros::xdp, programs::XdpContext};
 use aya_log_ebpf::info;
+
 use core::mem::size_of;
+const TOKEN_SCALE: u64 = 1_000_000_000;
+const REFILL_RATE: u64 = 100;
+const BUCKET_CAPACITY: u64 = 100 * TOKEN_SCALE;
+
+#[repr(C)]
+struct TokenBucket {
+    lock: bpf_spin_lock,
+    _padding: u32,
+    tokens: u64,
+    last_refill: u64,
+}
+
+#[btf_map]
+static RATE_LIMIT: BtfHashMap<[u8; 4], TokenBucket, 10000> = BtfHashMap::new();
+
 #[map]
 static BLOCKLIST: HashMap<[u8; 4], u8> = HashMap::with_max_entries(1024, 0);
 
@@ -31,6 +50,58 @@ struct Ipv4Hdr {
     dst_addr: [u8; 4],
 }
 
+#[inline(always)]
+fn check_rate_limit(src_ip: &[u8; 4]) -> bool {
+    let now = unsafe { bpf_ktime_get_ns() };
+
+    let Some(bucket) = get_or_create_bucket(src_ip, now) else {
+        return true;
+    };
+
+    unsafe {
+        let lock = &raw mut (*bucket).lock;
+
+        bpf_spin_lock(lock);
+
+        if now > (*bucket).last_refill {
+            let elapsed = now - (*bucket).last_refill;
+
+            let elapsed = elapsed.min(BUCKET_CAPACITY / REFILL_RATE);
+
+            let refill = elapsed * REFILL_RATE;
+
+            (*bucket).tokens = ((*bucket).tokens + refill).min(BUCKET_CAPACITY);
+            (*bucket).last_refill = now;
+        }
+
+        let allowed = (*bucket).tokens >= TOKEN_SCALE;
+
+        if allowed {
+            (*bucket).tokens -= TOKEN_SCALE;
+        }
+
+        bpf_spin_unlock(lock);
+
+        allowed
+    }
+}
+#[inline(always)]
+fn get_or_create_bucket(src_ip: &[u8; 4], now: u64) -> Option<*mut TokenBucket> {
+    if let Some(ptr) = RATE_LIMIT.get_ptr_mut(src_ip) {
+        return Some(ptr);
+    }
+
+    let bucket = TokenBucket {
+        lock: bpf_spin_lock { val: 0 },
+        _padding: 0,
+        tokens: BUCKET_CAPACITY,
+        last_refill: now,
+    };
+
+    let _ = RATE_LIMIT.insert(src_ip, &bucket, BPF_NOEXIST as u64);
+
+    RATE_LIMIT.get_ptr_mut(src_ip)
+}
 #[xdp]
 pub fn aegis_xdp(ctx: XdpContext) -> u32 {
     let packet_len = (ctx.data_end() - ctx.data()) as u64;
@@ -133,7 +204,9 @@ fn try_aegis_xdp(ctx: XdpContext) -> Result<u32, u32> {
 
         return Ok(xdp_action::XDP_DROP);
     }
-
+    if !check_rate_limit(&src_ip) {
+        return Ok(xdp_action::XDP_DROP);
+    }
     Ok(xdp_action::XDP_PASS)
 }
 
