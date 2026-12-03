@@ -1,14 +1,16 @@
 #![no_std]
 #![no_main]
+use aegis_xdp_common::TrafficStats;
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::HashMap;
+use aya_ebpf::maps::{HashMap, PerCpuArray};
 use aya_ebpf::{bindings::xdp_action, macros::xdp, programs::XdpContext};
 use aya_log_ebpf::info;
 use core::mem::size_of;
-
 #[map]
 static BLOCKLIST: HashMap<[u8; 4], u8> = HashMap::with_max_entries(1024, 0);
 
+#[map]
+static STATS: PerCpuArray<TrafficStats> = PerCpuArray::with_max_entries(1, 0);
 #[repr(C)]
 struct EthHdr {
     dst_addr: [u8; 6],
@@ -31,11 +33,40 @@ struct Ipv4Hdr {
 
 #[xdp]
 pub fn aegis_xdp(ctx: XdpContext) -> u32 {
-    match try_aegis_xdp(ctx) {
+    let packet_len = (ctx.data_end() - ctx.data()) as u64;
+
+    let action = match try_aegis_xdp(ctx) {
         Ok(ret) => ret,
         Err(_) => xdp_action::XDP_ABORTED,
+    };
+
+    update_stats(action, packet_len);
+
+    action
+}
+#[inline(always)]
+fn update_stats(action: u32, packet_len: u64) {
+    if let Some(stats) = STATS.get_ptr_mut(0) {
+        unsafe {
+            (*stats).total += 1;
+            (*stats).bytes += packet_len;
+
+            match action {
+                xdp_action::XDP_PASS => {
+                    (*stats).passed += 1;
+                }
+                xdp_action::XDP_DROP => {
+                    (*stats).dropped += 1;
+                }
+                xdp_action::XDP_ABORTED => {
+                    (*stats).aborted += 1;
+                }
+                _ => {}
+            }
+        }
     }
 }
+
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, u32> {
     let start = ctx.data();
@@ -93,7 +124,6 @@ fn try_aegis_xdp(ctx: XdpContext) -> Result<u32, u32> {
     let src_ip = unsafe { (*ipv4_hdr).src_addr };
 
     // Firewall rule
-    let src_ip = unsafe { (*ipv4_hdr).src_addr };
 
     if unsafe { BLOCKLIST.get(&src_ip) }.is_some() {
         info!(

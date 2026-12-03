@@ -3,8 +3,9 @@ use aya::programs::{Xdp, XdpMode};
 use clap::Parser;
 #[rustfmt::skip]
 use log::{debug, warn};
-use aya::maps::HashMap;
+use aegis_xdp_common::TrafficStats;
 use aya::maps::MapData;
+use aya::maps::{HashMap, PerCpuArray};
 use std::io::{self, BufRead};
 use std::net::Ipv4Addr;
 use tokio::signal;
@@ -16,12 +17,32 @@ struct Opt {
     iface: String,
 }
 
-fn handle_command(command: &str, blocklist: &mut HashMap<MapData, [u8; 4], u8>) {
+fn handle_command(
+    command: &str,
+    blocklist: &mut HashMap<MapData, [u8; 4], u8>,
+    stats_map: &PerCpuArray<MapData, TrafficStats>,
+) {
     let mut parts = command.split_whitespace();
 
     let Some(action) = parts.next() else {
         return;
     };
+    if action == "stats" {
+        match read_stats(stats_map) {
+            Ok(stats) => {
+                println!("Total packets:   {}", stats.total);
+                println!("Passed packets:  {}", stats.passed);
+                println!("Dropped packets: {}", stats.dropped);
+                println!("Aborted packets: {}", stats.aborted);
+                println!("Total bytes:     {}", stats.bytes);
+            }
+            Err(e) => {
+                println!("Failed to read stats: {}", e);
+            }
+        }
+
+        return;
+    }
 
     let Some(ip) = parts.next() else {
         println!("IP address is required");
@@ -54,6 +75,30 @@ fn handle_command(command: &str, blocklist: &mut HashMap<MapData, [u8; 4], u8>) 
     }
 }
 
+fn read_stats(
+    stats_map: &PerCpuArray<aya::maps::MapData, TrafficStats>,
+) -> anyhow::Result<TrafficStats> {
+    let values = stats_map.get(&0, 0)?;
+
+    let mut total = TrafficStats {
+        total: 0,
+        passed: 0,
+        dropped: 0,
+        aborted: 0,
+        bytes: 0,
+    };
+
+    for stats in values.iter() {
+        total.total += stats.total;
+        total.passed += stats.passed;
+        total.dropped += stats.dropped;
+        total.aborted += stats.aborted;
+        total.bytes += stats.bytes;
+    }
+
+    Ok(total)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
@@ -80,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         "/aegis-xdp"
     )))?;
     let mut blocklist = HashMap::<_, [u8; 4], u8>::try_from(ebpf.take_map("BLOCKLIST").unwrap())?;
-
+    let stats_map = PerCpuArray::<_, TrafficStats>::try_from(ebpf.take_map("STATS").unwrap())?;
     blocklist.insert([1, 1, 1, 1], 1, 0)?;
     match aya_log::EbpfLogger::init(&mut ebpf) {
         Err(e) => {
@@ -131,14 +176,18 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    println!("Firewall ready. Commands: block <ip>, unblock <ip>");
+    println!("Firewall ready. Commands: block <ip>, unblock <ip>, stats");
 
     loop {
         tokio::select! {
             command = rx.recv() => {
                 match command {
                     Some(command) => {
-                        handle_command(&command, &mut blocklist);
+                        handle_command(
+                            &command,
+                            &mut blocklist,
+                            &stats_map,
+                        );
                     }
                     None => break,
                 }
