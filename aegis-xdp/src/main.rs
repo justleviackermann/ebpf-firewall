@@ -3,24 +3,46 @@ use aya::programs::{Xdp, XdpMode};
 use clap::Parser;
 #[rustfmt::skip]
 use log::{debug, warn};
-use aegis_xdp_common::TrafficStats;
+use aegis_xdp_common::{RateConfig, TOKEN_SCALE, TrafficStats};
 use aya::maps::MapData;
 use aya::maps::{HashMap, PerCpuArray};
 use std::io::{self, BufRead};
 use std::net::Ipv4Addr;
 use tokio::signal;
 use tokio::sync::mpsc;
-
 #[derive(Debug, Parser)]
 struct Opt {
     #[clap(short, long, default_value = "eth0")]
     iface: String,
 }
 
+fn create_rate_config(
+    refill_rate: u64,
+    capacity: u64,
+    generation: u64,
+) -> anyhow::Result<RateConfig> {
+    anyhow::ensure!(refill_rate > 0, "Refill rate must be positive");
+
+    anyhow::ensure!(capacity > 0, "Capacity must be positive");
+
+    anyhow::ensure!(generation > 0, "Generation must be positive");
+
+    let scaled_capacity = capacity
+        .checked_mul(TOKEN_SCALE)
+        .context("Capacity is too large")?;
+
+    Ok(RateConfig {
+        refill_rate,
+        capacity: scaled_capacity,
+        generation,
+    })
+}
+
 fn handle_command(
     command: &str,
     blocklist: &mut HashMap<MapData, [u8; 4], u8>,
     stats_map: &PerCpuArray<MapData, TrafficStats>,
+    rate_config: &mut HashMap<MapData, u8, RateConfig>,
 ) {
     let mut parts = command.split_whitespace();
 
@@ -43,7 +65,42 @@ fn handle_command(
 
         return;
     }
+    if action == "rate" {
+        let Some(rate) = parts.next() else {
+            if let Err(e) = show_rate_config(rate_config) {
+                println!("Failed to read configuration: {}", e);
+            }
+            return;
+        };
 
+        let Some(capacity) = parts.next() else {
+            println!("Usage: rate <refill_rate> <capacity>");
+            return;
+        };
+        let (Ok(rate), Ok(capacity)) = (rate.parse::<u64>(), capacity.parse::<u64>()) else {
+            println!("Rate and capacity must be unsigned integers");
+            return;
+        };
+
+        if parts.next().is_some() {
+            println!("Usage: rate <refill_rate> <capacity>");
+            return;
+        }
+
+        match update_rate_config(rate_config, rate, capacity) {
+            Ok(()) => {
+                println!(
+                    "Rate updated: {} packets/sec, burst capacity: {}",
+                    rate, capacity
+                );
+            }
+            Err(e) => {
+                println!("Failed to update rate: {}", e);
+            }
+        }
+
+        return;
+    }
     let Some(ip) = parts.next() else {
         println!("IP address is required");
         return;
@@ -99,6 +156,35 @@ fn read_stats(
     Ok(total)
 }
 
+fn update_rate_config(
+    rate_config: &mut HashMap<MapData, u8, RateConfig>,
+    refill_rate: u64,
+    capacity: u64,
+) -> anyhow::Result<()> {
+    let current = rate_config.get(&0u8, 0)?;
+
+    let generation = current
+        .generation
+        .checked_add(1)
+        .context("Configuration generation overflow")?;
+
+    let config = create_rate_config(refill_rate, capacity, generation)?;
+
+    rate_config.insert(0u8, config, 0)?;
+
+    Ok(())
+}
+
+fn show_rate_config(rate_config: &HashMap<MapData, u8, RateConfig>) -> anyhow::Result<()> {
+    let config = rate_config.get(&0u8, 0)?;
+
+    println!("Refill rate:    {} packets/sec", config.refill_rate);
+    println!("Burst capacity: {} packets", config.capacity / TOKEN_SCALE);
+    println!("Generation:     {}", config.generation);
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
@@ -124,9 +210,18 @@ async fn main() -> anyhow::Result<()> {
         env!("OUT_DIR"),
         "/aegis-xdp"
     )))?;
+
+    let mut rate_config = HashMap::<_, u8, RateConfig>::try_from(
+        ebpf.take_map("RATE_CONFIG")
+            .context("RATE_CONFIG map not found")?,
+    )?;
     let mut blocklist = HashMap::<_, [u8; 4], u8>::try_from(ebpf.take_map("BLOCKLIST").unwrap())?;
     let stats_map = PerCpuArray::<_, TrafficStats>::try_from(ebpf.take_map("STATS").unwrap())?;
     blocklist.insert([1, 1, 1, 1], 1, 0)?;
+    let initial_config = create_rate_config(100, 100, 1)?;
+
+    rate_config.insert(0u8, initial_config, 0)?;
+
     match aya_log::EbpfLogger::init(&mut ebpf) {
         Err(e) => {
             // This can happen if you remove all log statements from your eBPF program.
@@ -176,28 +271,30 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    println!("Firewall ready. Commands: block <ip>, unblock <ip>,stats");
+    println!(
+        "Firewall ready. Commands: block <ip>, unblock <ip>,stats, rate <refill_rate><capacity>"
+    );
 
     loop {
         tokio::select! {
-            command = rx.recv() => {
-                match command {
-                    Some(command) => {
-                        handle_command(
-                            &command,
-                            &mut blocklist,
-                            &stats_map,
-                        );
+                    command = rx.recv() => {
+                        match command {
+                            Some(command) => {
+                                handle_command(
+            &command,
+            &mut blocklist,
+            &stats_map,
+            &mut rate_config,
+        );                    }
+                            None => break,
+                        }
                     }
-                    None => break,
-                }
-            }
 
-            result = signal::ctrl_c() => {
-                result?;
-                break;
-            }
-        }
+                    result = signal::ctrl_c() => {
+                        result?;
+                        break;
+                    }
+                }
     }
     Ok(())
 }

@@ -9,6 +9,15 @@ pub struct TrafficStats {
     pub aborted: u64,
     pub bytes: u64,
 }
-
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RateConfig {
+    pub refill_rate: u64,
+    pub capacity: u64,
+    pub generation: u64,
+}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for TrafficStats {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for RateConfig {}
+pub const TOKEN_SCALE: u64 = 1_000_000_000;
