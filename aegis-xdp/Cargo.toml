@@ -21,6 +21,7 @@ tokio = { workspace = true, features = [
     "net",
     "signal",
     "sync",
+  "time",
 ] }
 clap = { workspace = true, features = ["derive"] }
 [build-dependencies]
@@ -44,3 +45,4 @@ aegis-xdp-ebpf = { path = "../aegis-xdp-ebpf" }
 [[bin]]
 name = "aegis-xdp"
 path = "src/main.rs"
+

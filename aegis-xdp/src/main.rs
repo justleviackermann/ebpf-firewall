@@ -1,188 +1,30 @@
+mod blocklist;
+mod cleanup;
+mod cli;
+mod clock;
+mod config;
+mod stats;
 use anyhow::Context as _;
 use aya::programs::{Xdp, XdpMode};
 use clap::Parser;
+use cleanup::cleanup_stale_buckets;
+use cli::handle_command;
+use clock::{BPF_F_LOCK, monotonic_now_ns};
+use config::create_rate_config;
 #[rustfmt::skip]
 use log::{debug, warn};
-use aegis_xdp_common::{RateConfig, TOKEN_SCALE, TrafficStats};
+use aegis_xdp_common::TokenBucketSnapshot;
+use aegis_xdp_common::{RateConfig, TrafficStats};
 use aya::maps::MapData;
-use aya::maps::{HashMap, PerCpuArray};
+use aya::maps::{Array, HashMap, PerCpuArray};
 use std::io::{self, BufRead};
-use std::net::Ipv4Addr;
 use tokio::signal;
 use tokio::sync::mpsc;
+use tokio::time::{self, Duration, MissedTickBehavior};
 #[derive(Debug, Parser)]
 struct Opt {
     #[clap(short, long, default_value = "eth0")]
     iface: String,
-}
-
-fn create_rate_config(
-    refill_rate: u64,
-    capacity: u64,
-    generation: u64,
-) -> anyhow::Result<RateConfig> {
-    anyhow::ensure!(refill_rate > 0, "Refill rate must be positive");
-
-    anyhow::ensure!(capacity > 0, "Capacity must be positive");
-
-    anyhow::ensure!(generation > 0, "Generation must be positive");
-
-    let scaled_capacity = capacity
-        .checked_mul(TOKEN_SCALE)
-        .context("Capacity is too large")?;
-
-    Ok(RateConfig {
-        refill_rate,
-        capacity: scaled_capacity,
-        generation,
-    })
-}
-
-fn handle_command(
-    command: &str,
-    blocklist: &mut HashMap<MapData, [u8; 4], u8>,
-    stats_map: &PerCpuArray<MapData, TrafficStats>,
-    rate_config: &mut HashMap<MapData, u8, RateConfig>,
-) {
-    let mut parts = command.split_whitespace();
-
-    let Some(action) = parts.next() else {
-        return;
-    };
-    if action == "stats" {
-        match read_stats(stats_map) {
-            Ok(stats) => {
-                println!("Total packets:   {}", stats.total);
-                println!("Passed packets:  {}", stats.passed);
-                println!("Dropped packets: {}", stats.dropped);
-                println!("Aborted packets: {}", stats.aborted);
-                println!("Total bytes:     {}", stats.bytes);
-            }
-            Err(e) => {
-                println!("Failed to read stats: {}", e);
-            }
-        }
-
-        return;
-    }
-    if action == "rate" {
-        let Some(rate) = parts.next() else {
-            if let Err(e) = show_rate_config(rate_config) {
-                println!("Failed to read configuration: {}", e);
-            }
-            return;
-        };
-
-        let Some(capacity) = parts.next() else {
-            println!("Usage: rate <refill_rate> <capacity>");
-            return;
-        };
-        let (Ok(rate), Ok(capacity)) = (rate.parse::<u64>(), capacity.parse::<u64>()) else {
-            println!("Rate and capacity must be unsigned integers");
-            return;
-        };
-
-        if parts.next().is_some() {
-            println!("Usage: rate <refill_rate> <capacity>");
-            return;
-        }
-
-        match update_rate_config(rate_config, rate, capacity) {
-            Ok(()) => {
-                println!(
-                    "Rate updated: {} packets/sec, burst capacity: {}",
-                    rate, capacity
-                );
-            }
-            Err(e) => {
-                println!("Failed to update rate: {}", e);
-            }
-        }
-
-        return;
-    }
-    let Some(ip) = parts.next() else {
-        println!("IP address is required");
-        return;
-    };
-
-    let ip = match ip.parse::<Ipv4Addr>() {
-        Ok(addr) => addr,
-        Err(_) => {
-            println!("Invalid IPv4 address");
-            return;
-        }
-    };
-
-    let key = ip.octets();
-    match action {
-        "block" => match blocklist.insert(key, 1, 0) {
-            Ok(_) => println!("Blocked {}", ip),
-            Err(e) => println!("Failed to block: {}", e),
-        },
-
-        "unblock" => match blocklist.remove(&key) {
-            Ok(_) => println!("Unblocked {}", ip),
-            Err(e) => println!("Failed to unblock: {}", e),
-        },
-
-        _ => {
-            println!("Unknown command: {}", action);
-        }
-    }
-}
-
-fn read_stats(
-    stats_map: &PerCpuArray<aya::maps::MapData, TrafficStats>,
-) -> anyhow::Result<TrafficStats> {
-    let values = stats_map.get(&0, 0)?;
-
-    let mut total = TrafficStats {
-        total: 0,
-        passed: 0,
-        dropped: 0,
-        aborted: 0,
-        bytes: 0,
-    };
-
-    for stats in values.iter() {
-        total.total += stats.total;
-        total.passed += stats.passed;
-        total.dropped += stats.dropped;
-        total.aborted += stats.aborted;
-        total.bytes += stats.bytes;
-    }
-
-    Ok(total)
-}
-
-fn update_rate_config(
-    rate_config: &mut HashMap<MapData, u8, RateConfig>,
-    refill_rate: u64,
-    capacity: u64,
-) -> anyhow::Result<()> {
-    let current = rate_config.get(&0u8, 0)?;
-
-    let generation = current
-        .generation
-        .checked_add(1)
-        .context("Configuration generation overflow")?;
-
-    let config = create_rate_config(refill_rate, capacity, generation)?;
-
-    rate_config.insert(0u8, config, 0)?;
-
-    Ok(())
-}
-
-fn show_rate_config(rate_config: &HashMap<MapData, u8, RateConfig>) -> anyhow::Result<()> {
-    let config = rate_config.get(&0u8, 0)?;
-
-    println!("Refill rate:    {} packets/sec", config.refill_rate);
-    println!("Burst capacity: {} packets", config.capacity / TOKEN_SCALE);
-    println!("Generation:     {}", config.generation);
-
-    Ok(())
 }
 
 #[tokio::main]
@@ -215,13 +57,35 @@ async fn main() -> anyhow::Result<()> {
         ebpf.take_map("RATE_CONFIG")
             .context("RATE_CONFIG map not found")?,
     )?;
-    let mut blocklist = HashMap::<_, [u8; 4], u8>::try_from(ebpf.take_map("BLOCKLIST").unwrap())?;
-    let stats_map = PerCpuArray::<_, TrafficStats>::try_from(ebpf.take_map("STATS").unwrap())?;
-    blocklist.insert([1, 1, 1, 1], 1, 0)?;
+    let mut blocklist = HashMap::<_, [u8; 4], u8>::try_from(
+        ebpf.take_map("BLOCKLIST")
+            .context("BLOCKLIST map not found")?,
+    )?;
+    let stats_map = PerCpuArray::<_, TrafficStats>::try_from(
+        ebpf.take_map("STATS").context("STATS map not found")?,
+    )?;
+    // Start with an empty manual blocklist.
     let initial_config = create_rate_config(100, 100, 1)?;
-
+    let mut rate_limit: HashMap<MapData, [u8; 4], TokenBucketSnapshot> = HashMap::try_from(
+        ebpf.take_map("RATE_LIMIT")
+            .context("RATE_LIMIT map not found")?,
+    )?;
     rate_config.insert(0u8, initial_config, 0)?;
+    let mut fallback_bucket = Array::<_, TokenBucketSnapshot>::try_from(
+        ebpf.take_map("FALLBACK_BUCKET")
+            .context("FALLBACK_BUCKET map not found")?,
+    )?;
+    let initial_bucket = TokenBucketSnapshot {
+        _lock: 0,
+        _padding: 0,
+        tokens: initial_config.capacity,
+        last_refill: monotonic_now_ns()?,
+        refill_rate: initial_config.refill_rate,
+        capacity: initial_config.capacity,
+        generation: initial_config.generation,
+    };
 
+    fallback_bucket.set(0, initial_bucket, BPF_F_LOCK)?;
     match aya_log::EbpfLogger::init(&mut ebpf) {
         Err(e) => {
             // This can happen if you remove all log statements from your eBPF program.
@@ -238,7 +102,13 @@ async fn main() -> anyhow::Result<()> {
             }?;
             tokio::task::spawn(async move {
                 loop {
-                    let mut guard = logger.readable_mut().await.unwrap();
+                    let mut guard = match logger.readable_mut().await {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            warn!("logger stopped: {e}");
+                            break;
+                        }
+                    };
                     guard.get_inner_mut().flush();
                     guard.clear_ready();
                 }
@@ -246,7 +116,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let Opt { iface } = opt;
-    let program: &mut Xdp = ebpf.program_mut("aegis_xdp").unwrap().try_into()?;
+    let program: &mut Xdp = ebpf
+        .program_mut("aegis_xdp")
+        .context("XDP program not found")?
+        .try_into()?;
     program.load()?;
     program.attach(&iface, XdpMode::default())
         .context("failed to attach the XDP program with default mode - try changing XdpMode::default() to XdpMode::Skb")?;
@@ -271,30 +144,54 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    println!(
-        "Firewall ready. Commands: block <ip>, unblock <ip>,stats, rate <refill_rate><capacity>"
-    );
+    println!("Firewall ready on {iface}");
+    cli::print_help();
+    let mut cleanup_timer = time::interval(Duration::from_secs(10));
 
+    cleanup_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    cleanup_timer.tick().await;
     loop {
         tokio::select! {
-                    command = rx.recv() => {
-                        match command {
-                            Some(command) => {
-                                handle_command(
-            &command,
-            &mut blocklist,
-            &stats_map,
-            &mut rate_config,
-        );                    }
-                            None => break,
+            command = rx.recv() => {
+                match command {
+                    Some(command) => {
+                        handle_command(
+                            &command,
+                            &mut blocklist,
+                            &stats_map,
+                            &mut rate_config,
+                            &rate_limit,
+                        );
+                    }
+                    None => break,
+                }
+            }
+
+            _ = cleanup_timer.tick() => {
+                match cleanup_stale_buckets(
+                    &mut rate_limit,
+                    &rate_config,
+                ) {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            println!(
+                                "Cleanup: removed {} stale buckets",
+                                removed
+                            );
                         }
                     }
-
-                    result = signal::ctrl_c() => {
-                        result?;
-                        break;
+                    Err(e) => {
+                        eprintln!("Cleanup failed: {e}");
                     }
                 }
+            }
+
+            result = signal::ctrl_c() => {
+                result?;
+                break;
+            }
+        }
     }
     Ok(())
 }
