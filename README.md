@@ -14,6 +14,25 @@ A stateful IPv4 ingress firewall and packet rate limiter for Linux, written in R
 - Periodic, best-effort reclamation of idle token buckets.
 - Interactive CLI for inspecting kernel maps and changing policies.
 
+
+## Quick Start
+
+Download the precompiled Linux x86_64 binary from the latest release.
+
+chmod +x aegis-xdp-v0.1.0-linux-x86_64
+sudo ./aegis-xdp-v0.1.0-linux-x86_64 --iface eth0
+
+Replace eth0 with your network interface. Enter help to view available commands and press Ctrl+C to stop the firewall.
+
+Requirements: Linux x86_64, root privileges, compatible system libraries and native XDP support. No Rust or Cargo installation required.
+
+Compatibility: Tested on Linux 6.19.14+kali-amd64. See the release notes for details.
+
+For checksum verification and installation details, see the release page.
+
+Prefer compiling it yourself? [See Build from Source](#build-and-run).
+
+
 ## Benchmark results
 
 Measured on December 4–5, 2026, using Fedora as the traffic generator and a Kali Linux KVM guest as the firewall host. These are local virtual-network measurements, not physical NIC line-rate claims.
